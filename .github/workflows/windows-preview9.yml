@@ -65,7 +65,26 @@ jobs:
           Pop-Location
           $serverPath = Join-Path $code 'managed_server.py'
           $serverText = Get-Content $serverPath -Raw
-          $serverText.Replace('from streamlit.web.cli import main', "import asyncio`nasyncio.set_event_loop_policy(asyncio.WindowsSelectorEventLoopPolicy())`nprint('Setting Windows selector policy', flush=True)`nfrom streamlit.web.cli import main") | Set-Content -Encoding utf8 $serverPath
+          $patch = @'
+          import uvicorn
+          config_load = uvicorn.Config.load
+          def load_without_keepalive(config):
+              config_load(config)
+              app = config.loaded_app
+              async def close_after_response(scope, receive, send):
+                  if scope["type"] != "http":
+                      await app(scope, receive, send)
+                      return
+                  async def send_and_close(message):
+                      if message["type"] == "http.response.start":
+                          message = {**message, "headers": [*message.get("headers", ()), (b"connection", b"close")]}
+                      await send(message)
+                  await app(scope, receive, send_and_close)
+              config.loaded_app = close_after_response
+          uvicorn.Config.load = load_without_keepalive
+          print("Testing HTTP without persisted connections", flush=True)
+          '@
+          $serverText.Replace('from streamlit.web.cli import main', "$patch`nfrom streamlit.web.cli import main") | Set-Content -Encoding utf8 $serverPath
           $launcher = Join-Path $app 'launcher.py'
           Start-Process -FilePath (Join-Path $app 'bootstrap-python\pythonw.exe') -ArgumentList ('"' + $launcher + '"') -WorkingDirectory $app
           $portFile = Join-Path $app 'port.json'
@@ -138,7 +157,38 @@ jobs:
           setTimeout(()=>process.exit(process.exitCode ?? 1),25000).unref();
           '@ | Set-Content -Encoding utf8 network.cjs
           node network.cjs
+          $global:LASTEXITCODE = 0
           if ($LASTEXITCODE -ne 0) { Write-Host 'Node network failed' }
+          npm install --no-save playwright
+          if ($LASTEXITCODE -ne 0) { throw 'Could not prepare browser test' }
+          @'
+          const {chromium} = require('playwright');
+          setTimeout(()=>process.exit(2),55000).unref();
+          (async()=>{
+            const browser = await chromium.launch({channel:'msedge',headless:true,args:['--no-proxy-server']});
+            try {
+              const page = await browser.newPage();
+              page.on('requestfailed', req => console.log('request failed',req.url(), req.failure()));
+              page.on('response', res => { if (res.status() >= 400) console.log('HTTP',res.status(),res.url()); });
+              page.on('console', msg => { if (msg.type() === 'error') console.log('browser:',msg.text()); });
+              page.on('pageerror', err => console.log('page error:',err.message));
+              page.on('websocket', socket => {
+                console.log('opened WS',socket.url());
+                socket.on('socketerror', err => console.log('WS error:',err));
+              });
+              try {
+                await page.goto(process.env.APP_TEST_URL,{waitUntil:'commit',timeout:15000});
+                await page.getByRole('heading',{name:'ElectroChem Lab',exact:true,level:1}).waitFor({timeout:20000});
+                console.log('Edge rendered the application over the actual WebSocket.');
+              } catch(error) {
+                console.log('visible content:',await page.locator('body').innerText({timeout:3000}).catch(()=>'(no document)'));
+                throw error;
+              }
+            } finally { await browser.close(); }
+          })().catch(error=>{console.error(error);process.exitCode=1});
+          '@ | Set-Content -Encoding utf8 smoke.cjs
+          node smoke.cjs
+          if ($LASTEXITCODE -ne 0) { throw 'Browser smoke test failed' }
       - name: Show installer and server logs on failure
         if: failure()
         shell: pwsh
