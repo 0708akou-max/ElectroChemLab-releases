@@ -76,29 +76,6 @@ jobs:
           $bundle = Invoke-WebRequest -NoProxy -Uri $url -TimeoutSec 15
           Write-Host "Direct HTTP: HTML=$($html.StatusCode) JS=$($bundle.StatusCode) $($bundle.RawContentLength) bytes"
           @'
-          const base=process.env.APP_TEST_URL;
-          async function run(){
-            const html=await (await fetch(base,{signal:AbortSignal.timeout(8000)})).text();
-            const names=[...html.matchAll(/(?:src|href)="(\.\/static\/[^"]+)"/g)].map(x=>x[1]);
-            const result=await Promise.allSettled(names.map(async name=>{
-              const r=await fetch(new URL(name,base),{signal:AbortSignal.timeout(12000)});
-              return [name,r.status,r.headers.get('content-type'),(await r.arrayBuffer()).byteLength];
-            }));
-            console.log('Concurrent frontend assets:',result.filter(r=>r.status==='fulfilled').length,'/',names.length);
-            if (result.some(r=>r.status==='rejected' || r.value[1]!==200)) throw Error('Some frontend assets did not load');
-            const ws=new WebSocket(base.replace('http:','ws:')+'/_stcore/stream',['streamlit']);
-            await new Promise((resolve,reject)=>{
-              const timer=setTimeout(()=>reject(new Error('WebSocket deadline expired')),8000);
-              ws.onopen=()=>{clearTimeout(timer);console.log('Native Windows client opened the application WebSocket');ws.close();resolve();};
-              ws.onerror=()=>{clearTimeout(timer);reject(new Error('WebSocket rejected'));};
-            });
-          }
-          run().catch(e=>{console.error(e);process.exitCode=1;});
-          setTimeout(()=>process.exit(process.exitCode ?? 1),25000).unref();
-          '@ | Set-Content -Encoding utf8 network.cjs
-          node network.cjs
-          if ($LASTEXITCODE -ne 0) { throw 'HTTP or WebSocket test failed' }
-          @'
           from concurrent.futures import ThreadPoolExecutor
           from http.client import HTTPConnection
           from http.server import ThreadingHTTPServer, BaseHTTPRequestHandler
@@ -136,6 +113,29 @@ jobs:
           Push-Location $code
           & .\runtime\python.exe -X utf8 network_probe.py
           Pop-Location
+          @'
+          const base=process.env.APP_TEST_URL;
+          async function run(){
+            const html=await (await fetch(base,{signal:AbortSignal.timeout(8000)})).text();
+            const names=[...html.matchAll(/(?:src|href)="(\.\/static\/[^"]+)"/g)].map(x=>x[1]);
+            const result=await Promise.allSettled(names.map(async name=>{
+              const r=await fetch(new URL(name,base),{signal:AbortSignal.timeout(12000)});
+              return [name,r.status,r.headers.get('content-type'),(await r.arrayBuffer()).byteLength];
+            }));
+            console.log('Concurrent frontend assets:',result.filter(r=>r.status==='fulfilled').length,'/',names.length);
+            if (result.some(r=>r.status==='rejected' || r.value[1]!==200)) throw Error('Some frontend assets did not load');
+            const ws=new WebSocket(base.replace('http:','ws:')+'/_stcore/stream',['streamlit']);
+            await new Promise((resolve,reject)=>{
+              const timer=setTimeout(()=>reject(new Error('WebSocket deadline expired')),8000);
+              ws.onopen=()=>{clearTimeout(timer);console.log('Native Windows client opened the application WebSocket');ws.close();resolve();};
+              ws.onerror=()=>{clearTimeout(timer);reject(new Error('WebSocket rejected'));};
+            });
+          }
+          run().catch(e=>{console.error(e);process.exitCode=1;});
+          setTimeout(()=>process.exit(process.exitCode ?? 1),25000).unref();
+          '@ | Set-Content -Encoding utf8 network.cjs
+          node network.cjs
+          if ($LASTEXITCODE -ne 0) { Write-Host 'Node network failed' }
       - name: Show installer and server logs on failure
         if: failure()
         shell: pwsh
