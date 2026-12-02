@@ -116,17 +116,18 @@ jobs:
               Get-Content "$pwd\$name.log","$pwd\$name.err" -Tail 50
             }
           }
-          Test-DirectStreamlit 58261 'direct-167'
           $wheels = Join-Path $env:RUNNER_TEMP 'preview-test-wheels'
-          python -m pip download --quiet --no-deps --dest $wheels streamlit==1.68.0
+          python -m pip download --quiet --no-deps --dest $wheels --platform win_amd64 --python-version 3.12 --only-binary=:all: streamlit==1.56.0 tornado==6.6.1
           if ($LASTEXITCODE -ne 0) { throw 'Cannot download comparison wheel' }
           $packages = Join-Path $code 'runtime\Lib\site-packages'
           Remove-Item (Join-Path $packages 'streamlit') -Force -Recurse
           Remove-Item (Join-Path $packages 'streamlit-*.dist-info') -Force -Recurse
-          $wheel = Get-ChildItem $wheels -Filter 'streamlit-*.whl' | Select-Object -First 1
-          Copy-Item $wheel.FullName (Join-Path $wheels 'streamlit.zip')
-          Expand-Archive (Join-Path $wheels 'streamlit.zip') $packages -Force
-          Test-DirectStreamlit 58262 'direct-168'
+          Get-ChildItem $wheels -Filter '*.whl' | ForEach-Object {
+            $archive = Join-Path $wheels ($_.BaseName + '.zip')
+            Copy-Item $_.FullName $archive
+            Expand-Archive $archive $packages -Force
+          }
+          Test-DirectStreamlit 58263 'direct-156-tornado'
           $global:LASTEXITCODE = 0
       - name: Show installer and server logs on failure
         if: failure()
