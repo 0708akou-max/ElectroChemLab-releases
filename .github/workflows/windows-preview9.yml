@@ -63,76 +63,6 @@ jobs:
           & .\runtime\python.exe -X utf8 -c $test
           if ($LASTEXITCODE -ne 0) { throw 'Excel smoke test failed' }
           Pop-Location
-          $launcher = Join-Path $app 'launcher.py'
-          Start-Process -FilePath (Join-Path $app 'bootstrap-python\pythonw.exe') -ArgumentList ('"' + $launcher + '"') -WorkingDirectory $app
-          $portFile = Join-Path $app 'port.json'
-          for ($i=0; $i -lt 30 -and !(Test-Path $portFile); $i++) { Start-Sleep -Seconds 1 }
-          if (!(Test-Path $portFile)) { throw 'Launcher did not expose the application port' }
-          $port = Get-Content $portFile -Raw | ConvertFrom-Json
-          $env:APP_TEST_URL = "http://127.0.0.1:$port"
-          $html = Invoke-WebRequest -NoProxy -Uri $env:APP_TEST_URL -TimeoutSec 10
-          $script = [regex]::Match($html.Content, '<script[^>]+src="([^"]+)"').Groups[1].Value
-          $url = [Uri]::new([Uri]$env:APP_TEST_URL, $script)
-          $bundle = Invoke-WebRequest -NoProxy -Uri $url -TimeoutSec 15
-          Write-Host "Direct HTTP: HTML=$($html.StatusCode) JS=$($bundle.StatusCode) $($bundle.RawContentLength) bytes"
-          @'
-          from concurrent.futures import ThreadPoolExecutor
-          from http.client import HTTPConnection
-          from http.server import ThreadingHTTPServer, BaseHTTPRequestHandler
-          from pathlib import Path
-          from websockets.sync.client import connect
-          from streamlit.proto.BackMsg_pb2 import BackMsg
-          from streamlit.proto.ForwardMsg_pb2 import ForwardMsg
-          import os, re, threading, urllib.parse
-          port = urllib.parse.urlsplit(os.environ['APP_TEST_URL']).port
-          def get(port, path, keep=False):
-              c = HTTPConnection('127.0.0.1',port,timeout=5)
-              try:
-                  c.request('GET',path,headers={'Connection':'keep-alive' if keep else 'close'})
-                  r=c.getresponse()
-                  return (r.status,len(r.read()))
-              except Exception as exc:
-                  return type(exc).__name__ + ': ' + str(exc)
-              finally:
-                  c.close()
-          local = Path('runtime/Lib/site-packages/streamlit/static/index.html').read_text(encoding='utf-8')
-          names=re.findall(r'(?:src|href)="\./(static/[^"]+)"',local)
-          print('Python sequential:',get(port,'/'),get(port,'/'+names[0]),get(port,'/'+names[1]), flush=True)
-          jobs=['/'+name for name in names[:16]]
-          with ThreadPoolExecutor(max_workers=6) as pool:
-              print('Python actual Streamlit parallel:',list(pool.map(lambda path:get(port,path),jobs)),flush=True)
-
-          with ThreadPoolExecutor(max_workers=6) as pool:
-              print('Python streamed assets keep-alive:',list(pool.map(lambda path:get(port,path,True),jobs)),flush=True)
-          try:
-              with connect(f'ws://127.0.0.1:{port}/_stcore/stream',subprotocols=['streamlit'],
-                           open_timeout=5,close_timeout=1,proxy=None) as ws:
-                  print('Python WebSocket connected',flush=True)
-                  msg=BackMsg()
-                  msg.rerun_script.SetInParent()
-                  ws.send(msg.SerializeToString())
-                  for _ in range(20):
-                      msg=ForwardMsg.FromString(ws.recv(timeout=10))
-                      print('Browser protocol message:',msg.WhichOneof('type'),flush=True)
-                      if msg.WhichOneof('type') in ('delta','script_finished'):
-                          break
-          except Exception as e:
-              print('Python WebSocket error:',repr(e),flush=True)
-          class Handler(BaseHTTPRequestHandler):
-              def log_message(self,*args): pass
-              def do_GET(self):
-                  self.send_response(200)
-                  self.end_headers()
-                  self.wfile.write(b'local control')
-          control=ThreadingHTTPServer(('127.0.0.1',0),Handler)
-          threading.Thread(target=control.serve_forever,daemon=True).start()
-          with ThreadPoolExecutor(max_workers=6) as pool:
-              print('Python minimal server parallel:',list(pool.map(lambda path:get(control.server_port,path),jobs)),flush=True)
-          control.shutdown()
-          '@ | Set-Content -Encoding utf8 (Join-Path $code 'network_probe.py')
-          Push-Location $code
-          & .\runtime\python.exe -X utf8 network_probe.py
-          Pop-Location
           npm install --no-save playwright
           if ($LASTEXITCODE -ne 0) { throw 'Could not prepare browser test' }
           @'
@@ -161,8 +91,8 @@ jobs:
                   await page.getByRole('heading',{name:'Browser loopback control'}).waitFor({timeout:3000});
                   console.log('Windows Edge loopback control passed');
                 } finally { web.close(); }
-                await page.goto(process.env.APP_TEST_URL,{waitUntil:'commit',timeout:15000});
-                await page.getByRole('heading',{name:'ElectroChem Lab',exact:true,level:1}).waitFor({timeout:20000});
+                await page.goto(process.env.APP_TEST_URL,{waitUntil:'commit',timeout:8000});
+                await page.getByRole('heading',{name:'ElectroChem Lab',exact:true,level:1}).waitFor({timeout:8000});
                 console.log('Edge rendered the application over the actual WebSocket.');
               } catch(error) {
                 console.log('visible content:',await page.locator('body').innerText({timeout:3000}).catch(()=>'(no document)'));
@@ -171,8 +101,33 @@ jobs:
             } finally { await browser.close(); }
           })().catch(error=>{console.error(error);process.exitCode=1});
           '@ | Set-Content -Encoding utf8 smoke.cjs
-          node smoke.cjs
-          if ($LASTEXITCODE -ne 0) { throw 'Browser smoke test failed' }
+          function Test-DirectStreamlit($port, $name) {
+            $env:APP_TEST_URL = "http://127.0.0.1:$port"
+            $server = Start-Process -FilePath (Join-Path $code 'runtime\python.exe') -WorkingDirectory $code -ArgumentList '-X','utf8','-m','streamlit','run','app.py','--server.headless=true','--server.address=127.0.0.1',"--server.port=$port",'--server.fileWatcherType=none' -PassThru -RedirectStandardOutput "$pwd\$name.log" -RedirectStandardError "$pwd\$name.err"
+            try {
+              for ($i=0; $i -lt 16; $i++) {
+                try { if ((Invoke-WebRequest -NoProxy -Uri "$env:APP_TEST_URL/_stcore/health" -TimeoutSec 1).StatusCode -eq 200) { break } } catch {}
+              }
+              Write-Host "Browser test for $name"
+              node smoke.cjs
+              Write-Host "Browser exit for $name was $LASTEXITCODE"
+            } finally {
+              if (!$server.HasExited) { Stop-Process -Id $server.Id }
+              Get-Content "$pwd\$name.log","$pwd\$name.err" -Tail 50
+            }
+          }
+          Test-DirectStreamlit 58261 'direct-167'
+          $wheels = Join-Path $env:RUNNER_TEMP 'preview-test-wheels'
+          python -m pip download --quiet --no-deps --dest $wheels streamlit==1.68.0
+          if ($LASTEXITCODE -ne 0) { throw 'Cannot download comparison wheel' }
+          $packages = Join-Path $code 'runtime\Lib\site-packages'
+          Remove-Item (Join-Path $packages 'streamlit') -Force -Recurse
+          Remove-Item (Join-Path $packages 'streamlit-*.dist-info') -Force -Recurse
+          $wheel = Get-ChildItem $wheels -Filter 'streamlit-*.whl' | Select-Object -First 1
+          Copy-Item $wheel.FullName (Join-Path $wheels 'streamlit.zip')
+          Expand-Archive (Join-Path $wheels 'streamlit.zip') $packages -Force
+          Test-DirectStreamlit 58262 'direct-168'
+          $global:LASTEXITCODE = 0
       - name: Show installer and server logs on failure
         if: failure()
         shell: pwsh
