@@ -80,11 +80,13 @@ jobs:
           @'
           const {chromium} = require('playwright');
           (async()=>{
-            const browser = await chromium.launch({channel:'msedge',headless:true});
+            const channel=process.argv[2];
+            const browser = await chromium.launch({channel,headless:true,args:['--no-proxy-server']});
             try {
               const page = await browser.newPage();
               page.on('requestfailed', req => console.log('request failed',req.url(), req.failure()));
-              page.on('response', res => { if (res.status() >= 400) console.log('HTTP',res.status(),res.url()); });
+              page.on('request', req => console.log('request', req.url()));
+              page.on('response', res => console.log('HTTP',res.status(),res.url()));
               page.on('console', msg => { if (msg.type() === 'error') console.log('browser:',msg.text()); });
               page.on('pageerror', err => console.log('page error:',err.message));
               page.on('websocket', socket => {
@@ -93,17 +95,20 @@ jobs:
               });
               try {
                 await page.goto(process.env.APP_TEST_URL,{waitUntil:'commit',timeout:45000});
-                await page.getByRole('heading',{name:'ElectroChem Lab',exact:true,level:1}).waitFor({timeout:60000});
-                console.log('Edge rendered the application over the actual WebSocket.');
+                await page.getByRole('heading',{name:'ElectroChem Lab',exact:true,level:1}).waitFor({timeout:30000});
+                console.log(channel,'rendered the application over the actual WebSocket.');
               } catch(error) {
-                console.log('visible content:',await page.locator('body').innerText({timeout:3000}).catch(()=>'(no document)'));
+                console.log('document head:',(await page.content().catch(()=>'(no document)')).slice(0,2400));
+                console.log('resource timing:',await page.evaluate(()=>performance.getEntriesByType('resource').map(entry=>[entry.name,entry.duration,entry.transferSize])));
                 throw error;
               }
             } finally { await browser.close(); }
           })().catch(error=>{console.error(error);process.exitCode=1});
           '@ | Set-Content -Encoding utf8 smoke.cjs
-          node smoke.cjs
-          if ($LASTEXITCODE -ne 0) { throw 'Browser smoke test failed' }
+          node smoke.cjs msedge
+          $edgeResult = $LASTEXITCODE
+          node smoke.cjs chrome
+          if ($LASTEXITCODE -ne 0 -or $edgeResult -ne 0) { throw 'Browser smoke test failed' }
       - name: Show installer and server logs on failure
         if: failure()
         shell: pwsh
