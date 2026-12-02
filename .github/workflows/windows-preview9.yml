@@ -63,28 +63,6 @@ jobs:
           & .\runtime\python.exe -X utf8 -c $test
           if ($LASTEXITCODE -ne 0) { throw 'Excel smoke test failed' }
           Pop-Location
-          $serverPath = Join-Path $code 'managed_server.py'
-          $serverText = Get-Content $serverPath -Raw
-          $patch = @'
-          import uvicorn
-          config_load = uvicorn.Config.load
-          def load_without_keepalive(config):
-              config_load(config)
-              app = config.loaded_app
-              async def close_after_response(scope, receive, send):
-                  if scope["type"] != "http":
-                      await app(scope, receive, send)
-                      return
-                  async def send_and_close(message):
-                      if message["type"] == "http.response.start":
-                          message = {**message, "headers": [*message.get("headers", ()), (b"connection", b"close")]}
-                      await send(message)
-                  await app(scope, receive, send_and_close)
-              config.loaded_app = close_after_response
-          uvicorn.Config.load = load_without_keepalive
-          print("Testing HTTP without persisted connections", flush=True)
-          '@
-          $serverText.Replace('from streamlit.web.cli import main', "$patch`nfrom streamlit.web.cli import main") | Set-Content -Encoding utf8 $serverPath
           $launcher = Join-Path $app 'launcher.py'
           Start-Process -FilePath (Join-Path $app 'bootstrap-python\pythonw.exe') -ArgumentList ('"' + $launcher + '"') -WorkingDirectory $app
           $portFile = Join-Path $app 'port.json'
@@ -102,12 +80,15 @@ jobs:
           from http.client import HTTPConnection
           from http.server import ThreadingHTTPServer, BaseHTTPRequestHandler
           from pathlib import Path
+          from websockets.sync.client import connect
+          from streamlit.proto.BackMsg_pb2 import BackMsg
+          from streamlit.proto.ForwardMsg_pb2 import ForwardMsg
           import os, re, threading, urllib.parse
           port = urllib.parse.urlsplit(os.environ['APP_TEST_URL']).port
-          def get(port, path):
+          def get(port, path, keep=False):
               c = HTTPConnection('127.0.0.1',port,timeout=5)
               try:
-                  c.request('GET',path,headers={'Connection':'close'})
+                  c.request('GET',path,headers={'Connection':'keep-alive' if keep else 'close'})
                   r=c.getresponse()
                   return (r.status,len(r.read()))
               except Exception as exc:
@@ -120,6 +101,23 @@ jobs:
           jobs=['/'+name for name in names[:16]]
           with ThreadPoolExecutor(max_workers=6) as pool:
               print('Python actual Streamlit parallel:',list(pool.map(lambda path:get(port,path),jobs)),flush=True)
+
+          with ThreadPoolExecutor(max_workers=6) as pool:
+              print('Python streamed assets keep-alive:',list(pool.map(lambda path:get(port,path,True),jobs)),flush=True)
+          try:
+              with connect(f'ws://127.0.0.1:{port}/_stcore/stream',subprotocols=['streamlit'],
+                           open_timeout=5,close_timeout=1,proxy=None) as ws:
+                  print('Python WebSocket connected',flush=True)
+                  msg=BackMsg()
+                  msg.rerun_script.SetInParent()
+                  ws.send(msg.SerializeToString())
+                  for _ in range(20):
+                      msg=ForwardMsg.FromString(ws.recv(timeout=10))
+                      print('Browser protocol message:',msg.WhichOneof('type'),flush=True)
+                      if msg.WhichOneof('type') in ('delta','script_finished'):
+                          break
+          except Exception as e:
+              print('Python WebSocket error:',repr(e),flush=True)
           class Handler(BaseHTTPRequestHandler):
               def log_message(self,*args): pass
               def do_GET(self):
@@ -135,30 +133,6 @@ jobs:
           Push-Location $code
           & .\runtime\python.exe -X utf8 network_probe.py
           Pop-Location
-          @'
-          const base=process.env.APP_TEST_URL;
-          async function run(){
-            const html=await (await fetch(base,{signal:AbortSignal.timeout(8000)})).text();
-            const names=[...html.matchAll(/(?:src|href)="(\.\/static\/[^"]+)"/g)].map(x=>x[1]);
-            const result=await Promise.allSettled(names.map(async name=>{
-              const r=await fetch(new URL(name,base),{signal:AbortSignal.timeout(12000)});
-              return [name,r.status,r.headers.get('content-type'),(await r.arrayBuffer()).byteLength];
-            }));
-            console.log('Concurrent frontend assets:',result.filter(r=>r.status==='fulfilled').length,'/',names.length);
-            if (result.some(r=>r.status==='rejected' || r.value[1]!==200)) throw Error('Some frontend assets did not load');
-            const ws=new WebSocket(base.replace('http:','ws:')+'/_stcore/stream',['streamlit']);
-            await new Promise((resolve,reject)=>{
-              const timer=setTimeout(()=>reject(new Error('WebSocket deadline expired')),8000);
-              ws.onopen=()=>{clearTimeout(timer);console.log('Native Windows client opened the application WebSocket');ws.close();resolve();};
-              ws.onerror=()=>{clearTimeout(timer);reject(new Error('WebSocket rejected'));};
-            });
-          }
-          run().catch(e=>{console.error(e);process.exitCode=1;});
-          setTimeout(()=>process.exit(process.exitCode ?? 1),25000).unref();
-          '@ | Set-Content -Encoding utf8 network.cjs
-          node network.cjs
-          $global:LASTEXITCODE = 0
-          if ($LASTEXITCODE -ne 0) { Write-Host 'Node network failed' }
           npm install --no-save playwright
           if ($LASTEXITCODE -ne 0) { throw 'Could not prepare browser test' }
           @'
@@ -169,7 +143,7 @@ jobs:
             try {
               const page = await browser.newPage();
               page.on('requestfailed', req => console.log('request failed',req.url(), req.failure()));
-              page.on('response', res => { if (res.status() >= 400) console.log('HTTP',res.status(),res.url()); });
+              page.on('response', res => { console.log('HTTP',res.status(),res.url()); });
               page.on('console', msg => { if (msg.type() === 'error') console.log('browser:',msg.text()); });
               page.on('pageerror', err => console.log('page error:',err.message));
               page.on('websocket', socket => {
@@ -177,6 +151,16 @@ jobs:
                 socket.on('socketerror', err => console.log('WS error:',err));
               });
               try {
+                const web = require('node:http').createServer((req,res)=>{
+                  res.writeHead(200,{'content-type':'text/html'});
+                  res.end('<h1>Browser loopback control</h1>');
+                });
+                await new Promise(resolve=>web.listen(0,'127.0.0.1',resolve));
+                try {
+                  await page.goto('http://127.0.0.1:'+web.address().port,{timeout:8000});
+                  await page.getByRole('heading',{name:'Browser loopback control'}).waitFor({timeout:3000});
+                  console.log('Windows Edge loopback control passed');
+                } finally { web.close(); }
                 await page.goto(process.env.APP_TEST_URL,{waitUntil:'commit',timeout:15000});
                 await page.getByRole('heading',{name:'ElectroChem Lab',exact:true,level:1}).waitFor({timeout:20000});
                 console.log('Edge rendered the application over the actual WebSocket.');
