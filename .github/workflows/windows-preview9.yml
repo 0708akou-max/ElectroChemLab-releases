@@ -63,6 +63,9 @@ jobs:
           & .\runtime\python.exe -X utf8 -c $test
           if ($LASTEXITCODE -ne 0) { throw 'Excel smoke test failed' }
           Pop-Location
+          $serverPath = Join-Path $code 'managed_server.py'
+          $serverText = Get-Content $serverPath -Raw
+          $serverText.Replace('from streamlit.web.cli import main', "import asyncio`nasyncio.set_event_loop_policy(asyncio.WindowsSelectorEventLoopPolicy())`nprint('Setting Windows selector policy', flush=True)`nfrom streamlit.web.cli import main") | Set-Content -Encoding utf8 $serverPath
           $launcher = Join-Path $app 'launcher.py'
           Start-Process -FilePath (Join-Path $app 'bootstrap-python\pythonw.exe') -ArgumentList ('"' + $launcher + '"') -WorkingDirectory $app
           $portFile = Join-Path $app 'port.json'
