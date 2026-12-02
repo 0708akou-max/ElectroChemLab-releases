@@ -1,4 +1,4 @@
-name: Windows Preview 9 install verification
+name: Windows Preview 9 EXE acceptance
 on:
   push:
     branches: [preview9-windows-qa]
@@ -6,10 +6,6 @@ permissions:
   contents: read
 jobs:
   verify:
-    strategy:
-      fail-fast: false
-      matrix:
-        variant: [skip-watcher, skip-stdin-watchdog, skip-auto-browser]
     runs-on: windows-2025
     timeout-minutes: 15
     steps:
@@ -23,6 +19,10 @@ jobs:
           $url = 'https://raw.githubusercontent.com/0708akou-max/ElectroChemLab-releases/' + $env:GITHUB_SHA + '/distribution/ElectroChemLab-2.0.0-preview.9-Setup-x64.exe'
           $status = Invoke-WebRequest -Uri $url -OutFile $exe -SkipHttpErrorCheck -PassThru
           if ($status.StatusCode -ne 200) { throw 'Installer download failed' }
+          $env:ELECTROCHEMLAB_HOME = Join-Path $env:RUNNER_TEMP '研究 保存先'
+          New-Item -ItemType Directory -Path $env:ELECTROCHEMLAB_HOME -Force | Out-Null
+          $marker = Join-Path $env:ELECTROCHEMLAB_HOME 'synthetic-preservation.txt'
+          'Synthetic persistence fixture' | Set-Content -Encoding utf8 $marker
           $path = $env:Path
           $oldTemp = $env:TEMP
           $oldTmp = $env:TMP
@@ -68,21 +68,7 @@ jobs:
           if ($LASTEXITCODE -ne 0) { throw 'Excel smoke test failed' }
           Pop-Location
           $launcher = Join-Path $app 'launcher.py'
-          $variant = '${{ matrix.variant }}'
-          if ($variant -eq 'skip-stdin-watchdog') {
-            $serverFile = Join-Path $code 'managed_server.py'
-            $body = Get-Content $serverFile -Raw
-            $body.Replace('Thread(target=exit_if_launcher_disappears,daemon=True).start()', 'pass') | Set-Content -Encoding utf8 $serverFile
-          }
-          if ($variant -eq 'skip-auto-browser') {
-            $body = Get-Content $launcher -Raw
-            $body.Replace("webbrowser.open(f'http://127.0.0.1:{port}')", 'pass') | Set-Content -Encoding utf8 $launcher
-          }
-          if ($variant -eq 'skip-watcher') {
-            $body = Get-Content $launcher -Raw
-            $body.Replace("'--server.headless=true',", "'--server.fileWatcherType=none','--server.headless=true',") | Set-Content -Encoding utf8 $launcher
-          }
-          Start-Process -FilePath (Join-Path $app 'bootstrap-python\pythonw.exe') -ArgumentList ('"' + $launcher + '"') -WorkingDirectory $app
+          $supervisor = Start-Process -PassThru -FilePath (Join-Path $app 'bootstrap-python\pythonw.exe') -ArgumentList ('"' + $launcher + '"') -WorkingDirectory $app
           $portFile = Join-Path $app 'port.json'
           for ($i=0; $i -lt 30 -and !(Test-Path $portFile); $i++) { Start-Sleep -Seconds 1 }
           if (!(Test-Path $portFile)) { throw 'Launcher did not expose the application port' }
@@ -124,6 +110,11 @@ jobs:
                 await page.goto(process.env.APP_TEST_URL,{waitUntil:'commit',timeout:15000});
                 await page.getByRole('heading',{name:'ElectroChem Lab',exact:true,level:1}).waitFor({timeout:20000});
                 console.log('Edge rendered the application over the actual WebSocket.');
+                await page.getByText('充放電解析',{exact:true}).first().click({timeout:6000});
+                await page.getByRole('heading',{name:'充放電解析',exact:true,level:1}).waitFor({timeout:10000});
+                await page.getByText('設定',{exact:true}).first().click({timeout:6000});
+                await page.getByRole('heading',{name:'ソフトウェアアップデート',exact:true}).waitFor({timeout:10000});
+                console.log('Windows Edge reached analysis and update settings.');
               } catch(error) {
                 console.log('visible content:',await page.locator('body').innerText({timeout:3000}).catch(()=>'(no document)'));
                 throw error;
@@ -133,6 +124,16 @@ jobs:
           '@ | Set-Content -Encoding utf8 smoke.cjs
           node smoke.cjs
           if ($LASTEXITCODE -ne 0) { throw 'Browser smoke test failed' }
+          Stop-Process -Id $supervisor.Id
+          $closed = $false
+          for ($i=0; $i -lt 20; $i++) {
+            try { Invoke-WebRequest -NoProxy -Uri "$env:APP_TEST_URL/_stcore/health" -TimeoutSec 1 | Out-Null }
+            catch { $closed = $true; break }
+            Start-Sleep -Milliseconds 250
+          }
+          if (!$closed) { throw 'Browser server did not stop when the launcher closed' }
+          if ((Get-Content $marker -Raw).Trim() -ne 'Synthetic persistence fixture') { throw 'Research folder changed' }
+          Write-Host 'Server exited with the launcher, and the synthetic research fixture stayed intact.'
       - name: Show installer and server logs on failure
         if: failure()
         shell: pwsh
