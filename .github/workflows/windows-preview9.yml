@@ -41,7 +41,7 @@ jobs:
           from data import digest
           from group_engine import analyze_group
           from project import empty_project
-          data = ('Cycle,Mode,Time[Sec],Voltage[V],Current[uA],Capacity[uAh]\n'
+          data = ('Cycle,Mode,Time[Sec],Voltage[V],Current[μA],Capacity[μAh]\n'
                   '1,CHG,0,0.5,100,100\n1,CHG,1,0.6,100,300\n1,CHG,2,0.7,100,550\n'
                   '1,DIS,3,0.8,-100,140\n1,DIS,4,0.7,-100,240\n').encode()
           state = empty_project()
@@ -57,6 +57,8 @@ jobs:
           & .\runtime\python.exe -X utf8 -c $test
           if ($LASTEXITCODE -ne 0) { throw 'Excel smoke test failed' }
           Pop-Location
+          $launcher = Join-Path $app 'launcher.py'
+          Start-Process -FilePath (Join-Path $app 'bootstrap-python\pythonw.exe') -ArgumentList ('"' + $launcher + '"') -WorkingDirectory $app
           $portFile = Join-Path $app 'port.json'
           for ($i=0; $i -lt 30 -and !(Test-Path $portFile); $i++) { Start-Sleep -Seconds 1 }
           if (!(Test-Path $portFile)) { throw 'Launcher did not expose the application port' }
