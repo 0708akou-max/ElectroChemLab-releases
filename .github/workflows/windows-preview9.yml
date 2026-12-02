@@ -18,12 +18,18 @@ jobs:
           $exe = Join-Path $setup 'ElectroChemLab-2.0.0-preview.9-Setup-x64.exe'
           $url = 'https://raw.githubusercontent.com/0708akou-max/ElectroChemLab-releases/' + $env:GITHUB_SHA + '/distribution/ElectroChemLab-2.0.0-preview.9-Setup-x64.exe'
           $status = Invoke-WebRequest -Uri $url -OutFile $exe -SkipHttpErrorCheck -PassThru
-          if ($status.StatusCode -eq 404) { Write-Host 'Installer has not been placed on this QA revision.'; exit 0 }
           if ($status.StatusCode -ne 200) { throw 'Installer download failed' }
           $path = $env:Path
+          $oldTemp = $env:TEMP
+          $oldTmp = $env:TMP
+          $env:TEMP = $setup
+          $env:TMP = $setup
           $env:Path = "$env:WINDIR\System32;$env:WINDIR"
+          if (Get-Command python.exe -ErrorAction SilentlyContinue) { throw 'System Python is visible during setup' }
           $p = Start-Process $exe -ArgumentList '/S' -Wait -PassThru
           $env:Path = $path
+          $env:TEMP = $oldTemp
+          $env:TMP = $oldTmp
           if ($p.ExitCode -ne 0) { throw "Installer returned $($p.ExitCode)" }
           $app = Join-Path $env:LOCALAPPDATA 'ElectroChemLab\App'
           $desktop = [Environment]::GetFolderPath('DesktopDirectory')
