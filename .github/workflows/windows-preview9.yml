@@ -63,6 +63,17 @@ jobs:
           & .\runtime\python.exe -X utf8 -c $test
           if ($LASTEXITCODE -ne 0) { throw 'Excel smoke test failed' }
           Pop-Location
+          $server = Join-Path $code 'managed_server.py'
+          $serverText = Get-Content $server -Raw
+          $serverText = $serverText.Replace("main()", @'
+          import asyncio
+          import uvicorn
+
+          uvicorn.Config.get_loop_factory = lambda self: asyncio.SelectorEventLoop
+          print("Test using Windows SelectorEventLoop", flush=True)
+          main()
+          '@)
+          Set-Content -Path $server -Value $serverText -Encoding utf8
           $launcher = Join-Path $app 'launcher.py'
           Start-Process -FilePath (Join-Path $app 'bootstrap-python\pythonw.exe') -ArgumentList ('"' + $launcher + '"') -WorkingDirectory $app
           $portFile = Join-Path $app 'port.json'
@@ -85,7 +96,7 @@ jobs:
               return [name,r.status,r.headers.get('content-type'),(await r.arrayBuffer()).byteLength];
             }));
             console.log('Concurrent frontend assets:',result.filter(r=>r.status==='fulfilled').length,'/',names.length);
-            console.log('Failed frontend assets:',result.map((r,i)=>r.status==='rejected'?[names[i],String(r.reason)]:null).filter(Boolean).slice(0,20));
+            if (result.some(r=>r.status==='rejected' || r.value[1]!==200)) throw Error('Some frontend assets did not load');
             const ws=new WebSocket(base.replace('http:','ws:')+'/_stcore/stream',['streamlit']);
             await new Promise((resolve,reject)=>{
               const timer=setTimeout(()=>reject(new Error('WebSocket deadline expired')),8000);
@@ -97,6 +108,7 @@ jobs:
           setTimeout(()=>process.exit(process.exitCode ?? 1),25000).unref();
           '@ | Set-Content -Encoding utf8 network.cjs
           node network.cjs
+          if ($LASTEXITCODE -ne 0) { throw 'HTTP or WebSocket test failed' }
           npm install --no-save playwright
           if ($LASTEXITCODE -ne 0) { throw 'Could not prepare browser test' }
           @'
